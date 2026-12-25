@@ -1,11 +1,22 @@
 /*
  * =========================================================================
  * SMART CLASSROOM SYSTEM — ESP32 CLIENT FIRMWARE
- * Connects to your Wi-Fi router and talks to the Node.js / Render server.
+ * WiFi Manager (Captive Portal) — no hardcoded credentials
  *
- * CHANGE THE THREE LINES MARKED  <<<  BEFORE FLASHING
+ * HOW WiFi CONFIGURATION WORKS:
+ * ─────────────────────────────
+ * First boot (or after reset):
+ *   1. ESP32 starts an Access Point:  "SmartClass-Setup"  pass: "setup1234"
+ *   2. Connect your phone/laptop to that network
+ *   3. A browser page opens automatically (captive portal) OR open 192.168.4.1
+ *   4. Pick your Wi-Fi network, enter password, click Save
+ *   5. ESP32 saves credentials to flash, reboots, connects automatically
  *
- * WIRING  (unchanged from original hardware design)
+ * To reconfigure Wi-Fi later:
+ *   Hold the RESET button (GPIO 0 / BOOT button) for 5 seconds on boot
+ *   → credentials are erased → AP mode starts again
+ *
+ * WIRING  (unchanged)
  * ─────────────────────────────────────────────────
  *  Relay  (Active-LOW lamp)   VCC→VIN  GND→GND  IN→D15
  *  Servo  (door lock)         VCC→VIN  GND→GND  SIG→D13
@@ -20,16 +31,18 @@
  *  Fingerprint TX→D16(RX2)  RX→D17(TX2)  VCC→3.3V  GND→GND
  * =========================================================================
  *
- * Required libraries (install in Arduino IDE → Library Manager):
- *   LiquidCrystal I2C  by Frank de Brabander
- *   MFRC522            by GithubCommunity
- *   Adafruit Fingerprint Sensor  by Adafruit
- *   ArduinoJson        by Benoit Blanchon  (v6.x)
- *   (WiFi, HTTPClient, Preferences are part of ESP32 Arduino core)
+ * Required libraries (Arduino IDE → Library Manager):
+ *   LiquidCrystal I2C          by Frank de Brabander
+ *   MFRC522                    by GithubCommunity
+ *   Adafruit Fingerprint Sensor by Adafruit
+ *   ArduinoJson                by Benoit Blanchon  (v6.x)
+ *   (WiFi, HTTPClient, WebServer, DNSServer, Preferences — ESP32 core)
  * =========================================================================
  */
 
 #include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <Wire.h>
@@ -40,64 +53,215 @@
 #include <Preferences.h>
 
 // ════════════════════════════════════════════════════════════════════════════
-// CONFIGURATION  ← change these three lines
+// ONLY THIS LINE NEEDS CHANGING — your deployed Render URL
 // ════════════════════════════════════════════════════════════════════════════
-const char* WIFI_SSID   = "YOUR_WIFI_SSID";       // <<<
-const char* WIFI_PASS   = "YOUR_WIFI_PASSWORD";    // <<<
-const char* SERVER_BASE = "https://smart-classroom-3ugh.onrender.com"; // Render deployment
-// For local testing:  "http://192.168.x.x:3000"
+const char* SERVER_BASE = "https://smart-classroom-3ugh.onrender.com";
+// For local testing use:  "http://192.168.x.x:3000"
 // ════════════════════════════════════════════════════════════════════════════
 
-// ── Pin definitions ──────────────────────────────────────────────────────────
+// ── AP / captive-portal settings ─────────────────────────────────────────────
+const char* AP_SSID = "SmartClass-Setup";
+const char* AP_PASS = "setup1234";          // min 8 chars; set "" for open AP
+const byte  DNS_PORT = 53;
+
+// ── Pin definitions ───────────────────────────────────────────────────────────
 #define RELAY_PIN   15
 #define SERVO_PIN   13
-#define IR1_PIN     32   // outer sensor — entry side
-#define IR2_PIN     33   // inner sensor — exit side
+#define IR1_PIN     32
+#define IR2_PIN     33
 #define GREEN_LED   25
 #define RED_LED     26
 #define BUZZER_PIN  27
 #define SS_PIN       5
 #define RST_PIN      4
+#define RESET_PIN    0   // BOOT button — hold on power-up to clear Wi-Fi creds
 
-// ── Hardware objects ─────────────────────────────────────────────────────────
-LiquidCrystal_I2C lcd(0x27, 16, 2); // try 0x3F if the display is blank
-MFRC522 rfid(SS_PIN, RST_PIN);
+// ── Hardware objects ──────────────────────────────────────────────────────────
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+MFRC522           rfid(SS_PIN, RST_PIN);
 Adafruit_Fingerprint finger = Adafruit_Fingerprint(&Serial2);
-Preferences prefs;
+Preferences       prefs;
+WebServer         portalServer(80);
+DNSServer         dnsServer;
 
-// ── Runtime state ────────────────────────────────────────────────────────────
-int  roomOccupancy   = 0;
-bool lampOn          = false;
-bool doorOpen        = false;
-bool fpSensorReady   = false;
+// ── Runtime state ─────────────────────────────────────────────────────────────
+int  roomOccupancy = 0;
+bool lampOn        = false;
+bool doorOpen      = false;
+bool fpSensorReady = false;
 
-// Door auto-close timer
 unsigned long doorOpenedAt = 0;
-const unsigned long DOOR_CLOSE_MS = 4000;  // 4 seconds (matches original)
+const unsigned long DOOR_CLOSE_MS  = 4000;
+const unsigned long ENROLL_POLL_MS = 2000;
+const unsigned long STATE_PUSH_MS  = 10000;
 
-// Non-blocking buzzer
-bool          beeping    = false;
-unsigned long beepEndMs  = 0;
+bool          beeping   = false;
+unsigned long beepEndMs = 0;
 
-// Bidirectional IR counter state machine
-int  irSeq     = 0;          // 0=idle 1=IR1 first (entering) 2=IR2 first (exiting)
+int  irSeq  = 0;
 unsigned long irSeqAt = 0;
-bool ir1Prev   = HIGH;
-bool ir2Prev   = HIGH;
+bool ir1Prev = HIGH, ir2Prev = HIGH;
 
-// Polling timers
-unsigned long lastEnrollPoll  = 0;
-unsigned long lastStatePush   = 0;
-const unsigned long ENROLL_POLL_MS = 2000;  // poll for enrollment jobs every 2 s
-const unsigned long STATE_PUSH_MS  = 10000; // push state snapshot every 10 s
+unsigned long lastEnrollPoll = 0, lastStatePush = 0;
 
-// Active enrollment job
-String enrollJobId     = "";
-String enrollJobName   = "";
-String enrollJobMethod = "";  // "fingerprint" or "rfid"
-bool   enrollActive    = false;
+String enrollJobId = "", enrollJobName = "", enrollJobMethod = "";
+bool   enrollActive = false;
 
-// ── Helpers ──────────────────────────────────────────────────────────────────
+// ════════════════════════════════════════════════════════════════════════════
+// CAPTIVE PORTAL HTML
+// ════════════════════════════════════════════════════════════════════════════
+
+const char PORTAL_HTML[] PROGMEM = R"rawhtml(
+<!DOCTYPE html><html><head>
+<meta charset='UTF-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>Smart Classroom WiFi Setup</title>
+<style>
+  body{font-family:sans-serif;background:#0b1120;color:#f8fafc;display:flex;
+       align-items:center;justify-content:center;min-height:100vh;margin:0}
+  .box{background:#1e293b;padding:32px;border-radius:16px;width:320px;
+       box-shadow:0 8px 32px rgba(0,0,0,.5)}
+  h2{margin:0 0 8px;color:#38bdf8;font-size:1.3em}
+  p{color:#94a3b8;font-size:.9em;margin:0 0 20px}
+  label{display:block;color:#94a3b8;font-size:.8em;margin-bottom:4px;text-transform:uppercase}
+  input,select{width:100%;padding:10px;border-radius:8px;border:1px solid #334155;
+    background:#0b1120;color:#f8fafc;font-size:.95em;box-sizing:border-box;margin-bottom:14px}
+  button{width:100%;padding:12px;border:none;border-radius:8px;background:#0284c7;
+    color:#fff;font-weight:700;font-size:1em;cursor:pointer}
+  button:hover{background:#0369a1}
+  .ok{color:#22c55e;font-weight:600;text-align:center;margin-top:12px;display:none}
+</style></head><body>
+<div class='box'>
+  <h2>&#128275; Smart Classroom</h2>
+  <p>Connect to your Wi-Fi network</p>
+  <form method='POST' action='/save'>
+    <label>Network (SSID)</label>
+    <input name='ssid' id='ssid' placeholder='Wi-Fi network name' required>
+    <label>Password</label>
+    <input name='pass' type='password' placeholder='Wi-Fi password'>
+    <button type='submit'>Save &amp; Connect</button>
+  </form>
+  <div class='ok' id='ok'>Saved! Device is restarting...</div>
+</div>
+</body></html>
+)rawhtml";
+
+const char SAVED_HTML[] PROGMEM = R"rawhtml(
+<!DOCTYPE html><html><head>
+<meta charset='UTF-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'>
+<title>Saved</title>
+<style>body{font-family:sans-serif;background:#0b1120;color:#f8fafc;display:flex;
+  align-items:center;justify-content:center;min-height:100vh;margin:0}
+.box{background:#1e293b;padding:32px;border-radius:16px;width:300px;text-align:center}
+h2{color:#22c55e}p{color:#94a3b8}</style></head><body>
+<div class='box'>
+  <h2>&#10003; Credentials Saved!</h2>
+  <p>The device will now restart and connect to your network.<br><br>
+  You can close this page.</p>
+</div></body></html>
+)rawhtml";
+
+// ════════════════════════════════════════════════════════════════════════════
+// Wi-Fi CREDENTIAL MANAGEMENT  (stored in NVS flash via Preferences)
+// ════════════════════════════════════════════════════════════════════════════
+
+void saveWifiCreds(const String& ssid, const String& pass) {
+  prefs.begin("wifi", false);
+  prefs.putString("ssid", ssid);
+  prefs.putString("pass", pass);
+  prefs.end();
+}
+
+bool loadWifiCreds(String& ssid, String& pass) {
+  prefs.begin("wifi", true);
+  ssid = prefs.getString("ssid", "");
+  pass = prefs.getString("pass", "");
+  prefs.end();
+  return ssid.length() > 0;
+}
+
+void clearWifiCreds() {
+  prefs.begin("wifi", false);
+  prefs.clear();
+  prefs.end();
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// CAPTIVE PORTAL  — runs until credentials are saved, then reboots
+// ════════════════════════════════════════════════════════════════════════════
+
+void startCaptivePortal() {
+  lcdLine(0, "WiFi Setup AP");
+  lcdLine(1, AP_SSID);
+  Serial.println("\n=== CAPTIVE PORTAL MODE ===");
+  Serial.println("Connect to AP: " + String(AP_SSID));
+  Serial.println("Then open:     http://192.168.4.1");
+
+  // Start AP
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  delay(300);
+
+  // DNS: redirect every domain to 192.168.4.1
+  dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
+
+  // Web server routes
+  portalServer.on("/", HTTP_GET, []() {
+    portalServer.send_P(200, "text/html", PORTAL_HTML);
+  });
+
+  // Captive portal detection endpoints (iOS, Android, Windows all use different ones)
+  auto sendPortal = []() { portalServer.send_P(200, "text/html", PORTAL_HTML); };
+  portalServer.on("/generate_204",          HTTP_GET, sendPortal); // Android
+  portalServer.on("/fwlink",                HTTP_GET, sendPortal); // Windows
+  portalServer.on("/hotspot-detect.html",   HTTP_GET, sendPortal); // iOS
+  portalServer.on("/connecttest.txt",       HTTP_GET, sendPortal); // Windows
+  portalServer.on("/ncsi.txt",              HTTP_GET, sendPortal); // Windows
+  portalServer.onNotFound(sendPortal);
+
+  portalServer.on("/save", HTTP_POST, []() {
+    String ssid = portalServer.arg("ssid");
+    String pass = portalServer.arg("pass");
+    ssid.trim();
+
+    if (ssid.length() == 0) {
+      portalServer.send(400, "text/html", "<h2>SSID cannot be empty</h2>");
+      return;
+    }
+
+    portalServer.send_P(200, "text/html", SAVED_HTML);
+    saveWifiCreds(ssid, pass);
+
+    Serial.println("Credentials saved — SSID: " + ssid);
+    lcdLine(0, "Creds Saved!");
+    lcdLine(1, "Restarting...  ");
+    delay(2000);
+    ESP.restart();
+  });
+
+  portalServer.begin();
+  Serial.println("Portal server started at " + WiFi.softAPIP().toString());
+
+  // Show AP IP on LCD
+  lcdLine(0, "Connect to:");
+  lcdLine(1, String(AP_SSID));
+  delay(2000);
+  lcdLine(0, "Open browser:  ");
+  lcdLine(1, WiFi.softAPIP().toString());
+
+  // Block here — keep portal alive until user saves credentials
+  while (true) {
+    dnsServer.processNextRequest();
+    portalServer.handleClient();
+    updateBuzzer();
+    delay(10);
+  }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// HARDWARE HELPERS
+// ════════════════════════════════════════════════════════════════════════════
 
 void setRelay(bool on) {
   lampOn = on;
@@ -108,11 +272,9 @@ void setServo(bool open) {
   doorOpen = open;
   if (open) {
     doorOpenedAt = millis();
-    int duty = (int)((1450.0 / 20000.0) * 65535); // ~90°
-    ledcWrite(SERVO_PIN, duty);
+    ledcWrite(SERVO_PIN, (int)((1450.0 / 20000.0) * 65535)); // ~90°
   } else {
-    int duty = (int)((500.0 / 20000.0) * 65535);  // 0°
-    ledcWrite(SERVO_PIN, duty);
+    ledcWrite(SERVO_PIN, (int)((500.0  / 20000.0) * 65535)); // 0°
   }
 }
 
@@ -131,23 +293,19 @@ void updateBuzzer() {
 
 void lcdLine(int row, String text) {
   lcd.setCursor(0, row);
-  String padded = text;
-  while (padded.length() < 16) padded += ' ';
-  lcd.print(padded.substring(0, 16));
+  String p = text;
+  while (p.length() < 16) p += ' ';
+  lcd.print(p.substring(0, 16));
 }
 
 void showIdle() {
   lcdLine(0, "In Room: " + String(roomOccupancy));
-  String doorStr  = doorOpen ? "OPN" : "CLS";
-  String lampStr  = lampOn   ? "ON"  : "OFF";
-  lcdLine(1, "Lamp:" + lampStr + " Door:" + doorStr);
+  lcdLine(1, "Lamp:" + String(lampOn?"ON ":"OFF") + " Door:" + String(doorOpen?"OPN":"CLS"));
 }
 
 void grantFeedback(String name) {
-  digitalWrite(RED_LED,   LOW);
-  digitalWrite(GREEN_LED, HIGH);
-  setServo(true);
-  startBeep(150);
+  digitalWrite(RED_LED, LOW); digitalWrite(GREEN_LED, HIGH);
+  setServo(true); startBeep(150);
   lcdLine(0, "Welcome!");
   lcdLine(1, name.substring(0, 16));
 }
@@ -156,301 +314,199 @@ void denyFeedback(String reason) {
   lcdLine(0, "Access Denied!");
   lcdLine(1, reason.substring(0, 16));
   for (int i = 0; i < 3; i++) {
-    digitalWrite(RED_LED,   LOW);
-    digitalWrite(BUZZER_PIN, HIGH);
-    delay(80);
-    digitalWrite(BUZZER_PIN, LOW);
-    digitalWrite(RED_LED,   HIGH);
-    delay(80);
+    digitalWrite(RED_LED, LOW);  digitalWrite(BUZZER_PIN, HIGH); delay(80);
+    digitalWrite(BUZZER_PIN, LOW); digitalWrite(RED_LED, HIGH);  delay(80);
   }
   showIdle();
 }
 
-// ── HTTP helpers ─────────────────────────────────────────────────────────────
+// ════════════════════════════════════════════════════════════════════════════
+// HTTP HELPERS
+// ════════════════════════════════════════════════════════════════════════════
 
-// POST JSON body, returns HTTP response code and fills responseBody
-int httpPost(const String& path, const String& jsonBody, String& responseBody) {
+int httpPost(const String& path, const String& body, String& resp) {
   if (WiFi.status() != WL_CONNECTED) return -1;
   HTTPClient http;
-  String url = String(SERVER_BASE) + path;
-  http.begin(url);
+  http.begin(String(SERVER_BASE) + path);
   http.addHeader("Content-Type", "application/json");
-  int code = http.POST(jsonBody);
-  if (code > 0) responseBody = http.getString();
+  int code = http.POST(body);
+  if (code > 0) resp = http.getString();
   http.end();
   return code;
 }
 
-// GET request, returns HTTP response code and fills responseBody
-int httpGet(const String& path, String& responseBody) {
+int httpGet(const String& path, String& resp) {
   if (WiFi.status() != WL_CONNECTED) return -1;
   HTTPClient http;
-  String url = String(SERVER_BASE) + path;
-  http.begin(url);
+  http.begin(String(SERVER_BASE) + path);
   int code = http.GET();
-  if (code > 0) responseBody = http.getString();
+  if (code > 0) resp = http.getString();
   http.end();
   return code;
 }
 
-// ── Access control ───────────────────────────────────────────────────────────
+// ════════════════════════════════════════════════════════════════════════════
+// ACCESS CONTROL
+// ════════════════════════════════════════════════════════════════════════════
 
 void reportRfidAccess(const String& uid) {
   StaticJsonDocument<128> doc;
   doc["rfidUid"] = uid;
-  String body;
+  String body, resp;
   serializeJson(doc, body);
-
-  String resp;
-  int code = httpPost("/api/access", body, resp);
-  if (code != 200) {
-    denyFeedback("Server Error");
-    return;
-  }
-
+  if (httpPost("/api/access", body, resp) != 200) { denyFeedback("Server Error"); return; }
   StaticJsonDocument<256> res;
-  if (deserializeJson(res, resp) != DeserializationError::Ok) {
-    denyFeedback("Parse Error");
-    return;
-  }
-
-  if (res["authorized"].as<bool>()) {
-    String name = res["student"]["name"] | "Student";
-    grantFeedback(name);
-  } else {
-    denyFeedback("Unknown RFID");
-  }
+  if (deserializeJson(res, resp) != DeserializationError::Ok) { denyFeedback("Parse Error"); return; }
+  if (res["authorized"].as<bool>()) grantFeedback(res["student"]["name"] | "Student");
+  else denyFeedback("Unknown RFID");
 }
 
 void reportFingerprintAccess(int fpId) {
   StaticJsonDocument<128> doc;
   doc["fingerprintId"] = String(fpId);
   doc["authorized"]    = true;
-  String body;
+  String body, resp;
   serializeJson(doc, body);
-
-  String resp;
-  int code = httpPost("/api/access", body, resp);
-  if (code != 200) {
-    denyFeedback("Server Error");
-    return;
-  }
-
+  if (httpPost("/api/access", body, resp) != 200) { denyFeedback("Server Error"); return; }
   StaticJsonDocument<256> res;
-  if (deserializeJson(res, resp) != DeserializationError::Ok) {
-    denyFeedback("Parse Error");
-    return;
-  }
-
+  if (deserializeJson(res, resp) != DeserializationError::Ok) { denyFeedback("Parse Error"); return; }
   if (res["authorized"].as<bool>()) {
-    String name = res["student"]["name"] | "Student";
-    grantFeedback(name);
+    grantFeedback(res["student"]["name"] | "Student");
   } else {
-    // Sensor matched but server says not registered → unlinked ID
-    lcdLine(0, "FP #" + String(fpId) + " Verified");
+    lcdLine(0, "FP #" + String(fpId) + " OK");
     lcdLine(1, "Not Registered  ");
-    setServo(true);           // still open the door (sensor approved)
-    digitalWrite(RED_LED,   LOW);
-    digitalWrite(GREEN_LED, HIGH);
-    startBeep(150);
+    setServo(true); digitalWrite(RED_LED, LOW); digitalWrite(GREEN_LED, HIGH); startBeep(150);
   }
 }
-
-// ── Occupancy reporting ───────────────────────────────────────────────────────
 
 void reportOccupancy(const String& action) {
   String resp;
-  int code = httpPost("/api/occupancy/" + action, "{}", resp);
-  if (code != 200) return;
-
+  if (httpPost("/api/occupancy/" + action, "{}", resp) != 200) return;
   StaticJsonDocument<256> res;
   if (deserializeJson(res, resp) != DeserializationError::Ok) return;
-
-  // Mirror server state locally
-  int occ = res["state"]["occupancy"] | roomOccupancy;
-  roomOccupancy = occ;
-  bool lightsOn = String(res["state"]["lights"] | "Off") == "On";
-  setRelay(lightsOn);
+  roomOccupancy = res["state"]["occupancy"] | roomOccupancy;
+  setRelay(String(res["state"]["lights"] | "Off") == "On");
   showIdle();
 }
-
-// ── State push ────────────────────────────────────────────────────────────────
 
 void pushState() {
   StaticJsonDocument<128> doc;
   doc["occupancy"] = roomOccupancy;
   doc["door"]      = doorOpen ? "OPEN" : "CLOSED";
   doc["lamp"]      = lampOn   ? "ON"   : "OFF";
-  String body;
+  String body, resp;
   serializeJson(doc, body);
-  String resp;
   httpPost("/api/device/state", body, resp);
 }
 
-// ── Fingerprint scan helpers ──────────────────────────────────────────────────
+// ════════════════════════════════════════════════════════════════════════════
+// FINGERPRINT ENROLLMENT
+// ════════════════════════════════════════════════════════════════════════════
 
-// Returns matched template ID on success, -2 on "no match", -1 on sensor busy/error
 int getFingerprintID() {
-  if (!fpSensorReady) return -1;
-  if (finger.getImage()       != FINGERPRINT_OK) return -1;
-  if (finger.image2Tz()       != FINGERPRINT_OK) return -1;
-  if (finger.fingerFastSearch() == FINGERPRINT_OK)   return finger.fingerID;
+  if (!fpSensorReady)                              return -1;
+  if (finger.getImage()       != FINGERPRINT_OK)  return -1;
+  if (finger.image2Tz()       != FINGERPRINT_OK)  return -1;
+  if (finger.fingerFastSearch() == FINGERPRINT_OK) return finger.fingerID;
   if (finger.fingerFastSearch() == FINGERPRINT_NOTFOUND) return -2;
   return -1;
 }
 
-// Runs the two-scan enrollment sequence; stores template at slot `id`.
-// Reports progress to the server via /api/device/enrollment/:jobId/status.
-bool enrollFingerprintSlot(int id) {
-  auto sendStatus = [&](const String& msg) {
-    StaticJsonDocument<128> doc;
-    doc["message"] = msg;
-    String body;
-    serializeJson(doc, body);
-    String resp;
-    httpPost("/api/device/enrollment/" + enrollJobId + "/status", body, resp);
-  };
+void sendEnrollStatus(const String& msg) {
+  StaticJsonDocument<128> doc;
+  doc["message"] = msg;
+  String body, resp;
+  serializeJson(doc, body);
+  httpPost("/api/device/enrollment/" + enrollJobId + "/status", body, resp);
+}
 
+bool enrollFingerprintSlot(int id) {
   lcdLine(0, "Enroll FP #" + String(id));
   lcdLine(1, "Place finger... ");
-  sendStatus("Place your finger on the sensor for the first scan.");
-
-  // --- First scan ---
+  sendEnrollStatus("Place your finger for the first scan.");
   unsigned long t = millis();
   while (finger.getImage() != FINGERPRINT_OK) {
     updateBuzzer();
-    if (millis() - t > 10000) { sendStatus("Timed out waiting for first scan."); return false; }
+    if (millis()-t > 10000) { sendEnrollStatus("Timed out on first scan."); return false; }
     delay(50);
   }
-  if (finger.image2Tz(1) != FINGERPRINT_OK) { sendStatus("First scan failed — try again."); return false; }
-
+  if (finger.image2Tz(1) != FINGERPRINT_OK) { sendEnrollStatus("First scan failed."); return false; }
   lcdLine(1, "Remove finger...");
-  sendStatus("First scan OK. Remove your finger.");
+  sendEnrollStatus("First scan OK. Remove your finger.");
   delay(1500);
   while (finger.getImage() != FINGERPRINT_NOFINGER) delay(50);
-
   lcdLine(1, "Place again...  ");
-  sendStatus("Place the same finger again for the second scan.");
-
-  // --- Second scan ---
+  sendEnrollStatus("Place the same finger again.");
   t = millis();
   while (finger.getImage() != FINGERPRINT_OK) {
     updateBuzzer();
-    if (millis() - t > 10000) { sendStatus("Timed out waiting for second scan."); return false; }
+    if (millis()-t > 10000) { sendEnrollStatus("Timed out on second scan."); return false; }
     delay(50);
   }
-  if (finger.image2Tz(2)       != FINGERPRINT_OK) { sendStatus("Second scan failed — press firmly."); return false; }
-  if (finger.createModel()      != FINGERPRINT_OK) { sendStatus("Fingerprints did not match — try again."); return false; }
-  if (finger.storeModel(id)     != FINGERPRINT_OK) { sendStatus("Could not store template in sensor."); return false; }
-
+  if (finger.image2Tz(2)   != FINGERPRINT_OK) { sendEnrollStatus("Second scan failed."); return false; }
+  if (finger.createModel()  != FINGERPRINT_OK) { sendEnrollStatus("Fingerprints did not match."); return false; }
+  if (finger.storeModel(id) != FINGERPRINT_OK) { sendEnrollStatus("Could not store template."); return false; }
   lcdLine(0, "Enrolled OK!    ");
-  lcdLine(1, "Slot #" + String(id) + "         ");
-  startBeep(200);
-  delay(800);
+  lcdLine(1, "Slot #" + String(id));
+  startBeep(200); delay(800);
   return true;
 }
 
-// ── Enrollment job processing ─────────────────────────────────────────────────
-
 void pollEnrollmentJob() {
-  if (enrollActive) return; // already handling one
-
+  if (enrollActive) return;
   String resp;
-  int code = httpGet("/api/device/enrollment/next", resp);
-  if (code != 200) return;
-
+  if (httpGet("/api/device/enrollment/next", resp) != 200) return;
   StaticJsonDocument<256> res;
   if (deserializeJson(res, resp) != DeserializationError::Ok) return;
-  if (res["job"].isNull()) return; // no job waiting
+  if (res["job"].isNull()) return;
 
   enrollJobId     = res["job"]["id"].as<String>();
   enrollJobName   = res["job"]["name"].as<String>();
   enrollJobMethod = res["job"]["method"].as<String>();
   enrollActive    = true;
+  lcdLine(0, "Enrolling:"); lcdLine(1, enrollJobName.substring(0,16));
 
-  lcdLine(0, "Enrolling:");
-  lcdLine(1, enrollJobName.substring(0, 16));
-
-  bool success = false;
+  StaticJsonDocument<128> result;
 
   if (enrollJobMethod == "fingerprint") {
-    // Pick the first free fingerprint slot (1-127)
     int slot = -1;
-    for (int i = 1; i <= 127; i++) {
-      if (finger.loadModel(i) != FINGERPRINT_OK) { slot = i; break; }
-    }
+    for (int i = 1; i <= 127; i++) { if (finger.loadModel(i) != FINGERPRINT_OK) { slot=i; break; } }
     if (slot == -1) {
-      // All 127 slots full — report failure
-      StaticJsonDocument<128> doc;
-      doc["success"] = false;
-      doc["message"] = "Fingerprint sensor memory is full (127/127 slots used).";
-      String body; serializeJson(doc, body);
-      String r;    httpPost("/api/device/enrollment/" + enrollJobId + "/complete", body, r);
+      result["success"] = false; result["message"] = "Sensor memory full.";
+    } else if (enrollFingerprintSlot(slot)) {
+      result["success"] = true; result["fingerprintId"] = slot;
     } else {
-      success = enrollFingerprintSlot(slot);
-      StaticJsonDocument<128> doc;
-      if (success) {
-        doc["success"]       = true;
-        doc["fingerprintId"] = slot;
-      } else {
-        doc["success"] = false;
-        doc["message"] = "Fingerprint enrollment failed. Please try again.";
-      }
-      String body; serializeJson(doc, body);
-      String r;    httpPost("/api/device/enrollment/" + enrollJobId + "/complete", body, r);
+      result["success"] = false; result["message"] = "Enrollment failed.";
     }
 
   } else if (enrollJobMethod == "rfid") {
-    // Wait for a card tap (up to 15 s)
-    lcdLine(0, "Tap RFID card   ");
-    lcdLine(1, enrollJobName.substring(0, 16));
-
-    StaticJsonDocument<128> statusDoc;
-    statusDoc["message"] = "Waiting for RFID card tap...";
-    String sb; serializeJson(statusDoc, sb);
-    String sr; httpPost("/api/device/enrollment/" + enrollJobId + "/status", sb, sr);
-
+    lcdLine(0, "Tap RFID card   "); lcdLine(1, enrollJobName.substring(0,16));
+    sendEnrollStatus("Waiting for RFID card tap...");
     String uid = "";
     unsigned long t = millis();
-    while (millis() - t < 15000) {
+    while (millis()-t < 15000) {
       updateBuzzer();
       if (rfid.PICC_IsNewCardPresent() && rfid.PICC_ReadCardSerial()) {
-        for (byte i = 0; i < rfid.uid.size; i++) {
+        for (byte i=0; i<rfid.uid.size; i++) {
           if (rfid.uid.uidByte[i] < 0x10) uid += "0";
           uid += String(rfid.uid.uidByte[i], HEX);
         }
-        uid.toUpperCase();
-        rfid.PICC_HaltA();
-        rfid.PCD_StopCrypto1();
-        break;
+        uid.toUpperCase(); rfid.PICC_HaltA(); rfid.PCD_StopCrypto1(); break;
       }
       delay(100);
     }
-
-    StaticJsonDocument<128> doc;
-    if (uid.length() > 0) {
-      doc["success"] = true;
-      doc["rfidUid"] = uid;
-      success = true;
-    } else {
-      doc["success"] = false;
-      doc["message"] = "No RFID card detected within 15 seconds.";
-    }
-    String body; serializeJson(doc, body);
-    String r;    httpPost("/api/device/enrollment/" + enrollJobId + "/complete", body, r);
+    if (uid.length()>0) { result["success"]=true; result["rfidUid"]=uid; }
+    else                { result["success"]=false; result["message"]="No card detected."; }
   }
 
-  if (success) {
-    startBeep(200);
-    lcdLine(0, "Enrolled OK!    ");
-    lcdLine(1, enrollJobName.substring(0, 16));
-    delay(1000);
-  }
+  String body, r;
+  serializeJson(result, body);
+  httpPost("/api/device/enrollment/" + enrollJobId + "/complete", body, r);
 
-  enrollJobId     = "";
-  enrollJobName   = "";
-  enrollJobMethod = "";
-  enrollActive    = false;
+  if (result["success"].as<bool>()) {
+    startBeep(200); lcdLine(0,"Enrolled OK!"); lcdLine(1,enrollJobName.substring(0,16)); delay(1000);
+  }
+  enrollJobId=""; enrollJobName=""; enrollJobMethod=""; enrollActive=false;
   showIdle();
 }
 
@@ -460,57 +516,82 @@ void pollEnrollmentJob() {
 void setup() {
   Serial.begin(115200);
 
-  // ── Pins ────────────────────────────────────────────────────────────────
-  pinMode(RELAY_PIN,  OUTPUT); digitalWrite(RELAY_PIN,  HIGH); // lamp OFF
+  // ── Pins ─────────────────────────────────────────────────────────────────
+  pinMode(RELAY_PIN,  OUTPUT); digitalWrite(RELAY_PIN,  HIGH);
   pinMode(GREEN_LED,  OUTPUT); digitalWrite(GREEN_LED,  LOW);
   pinMode(RED_LED,    OUTPUT); digitalWrite(RED_LED,    HIGH);
   pinMode(BUZZER_PIN, OUTPUT); digitalWrite(BUZZER_PIN, LOW);
   pinMode(IR1_PIN,    INPUT);
   pinMode(IR2_PIN,    INPUT);
+  pinMode(RESET_PIN,  INPUT_PULLUP);
 
-  // ── Servo via ESP32 LEDC ─────────────────────────────────────────────────
-  ledcAttach(SERVO_PIN, 50, 16); // 50 Hz, 16-bit
-  setServo(false);               // door closed
+  // ── Servo ─────────────────────────────────────────────────────────────────
+  ledcAttach(SERVO_PIN, 50, 16);
+  setServo(false);
 
-  // ── LCD ──────────────────────────────────────────────────────────────────
-  lcd.init();
-  lcd.backlight();
+  // ── LCD ───────────────────────────────────────────────────────────────────
+  lcd.init(); lcd.backlight();
   lcdLine(0, "Smart Classroom");
   lcdLine(1, "Booting...      ");
 
-  // ── SPI + RFID ───────────────────────────────────────────────────────────
+  // ── SPI + RFID ────────────────────────────────────────────────────────────
   SPI.begin();
   rfid.PCD_Init();
 
-  // ── Fingerprint sensor on UART2 (RX=16, TX=17) ──────────────────────────
+  // ── Fingerprint ───────────────────────────────────────────────────────────
   Serial2.begin(57600, SERIAL_8N1, 16, 17);
   finger.begin(57600);
   fpSensorReady = finger.verifyPassword();
-  if (!fpSensorReady) Serial.println("Fingerprint sensor not found — check wiring.");
+  if (!fpSensorReady) Serial.println("Fingerprint sensor not found.");
 
-  // ── Wi-Fi ────────────────────────────────────────────────────────────────
+  // ── Check for factory reset (hold BOOT button for 5 s on power-up) ───────
+  if (digitalRead(RESET_PIN) == LOW) {
+    lcdLine(0, "Hold to reset...");
+    lcdLine(1, "5 seconds...    ");
+    delay(5000);
+    if (digitalRead(RESET_PIN) == LOW) {
+      clearWifiCreds();
+      lcdLine(0, "WiFi Creds      ");
+      lcdLine(1, "CLEARED!        ");
+      startBeep(500);
+      delay(2000);
+    }
+  }
+
+  // ── Load stored Wi-Fi credentials ─────────────────────────────────────────
+  String ssid, pass;
+  bool haveCreds = loadWifiCreds(ssid, pass);
+
+  if (!haveCreds) {
+    // No credentials stored → start captive portal (blocks until saved)
+    startCaptivePortal();
+    return; // never reached — ESP.restart() is called inside portal
+  }
+
+  // ── Connect to saved network ──────────────────────────────────────────────
   lcdLine(0, "Connecting WiFi ");
-  lcdLine(1, String(WIFI_SSID).substring(0, 16));
+  lcdLine(1, ssid.substring(0, 16));
   WiFi.mode(WIFI_STA);
-  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  WiFi.begin(ssid.c_str(), pass.c_str());
 
   unsigned long wifiStart = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 15000) {
-    delay(500);
-    Serial.print(".");
+  while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < 20000) {
+    updateBuzzer(); delay(500); Serial.print(".");
   }
 
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println("\nWiFi connected: " + WiFi.localIP().toString());
     lcdLine(0, "WiFi OK!        ");
     lcdLine(1, WiFi.localIP().toString());
-    startBeep(120);
-    delay(1500);
+    startBeep(120); delay(1500);
   } else {
-    Serial.println("\nWiFi FAILED — check credentials.");
-    lcdLine(0, "WiFi FAILED!    ");
-    lcdLine(1, "Check creds...  ");
-    delay(3000);
+    // Connection failed → clear creds and start portal so user can re-enter
+    Serial.println("\nWiFi FAILED — clearing creds and starting portal.");
+    lcdLine(0, "WiFi Failed!    ");
+    lcdLine(1, "Starting setup..");
+    delay(2000);
+    clearWifiCreds();
+    startCaptivePortal(); // blocks until new credentials saved
   }
 
   showIdle();
@@ -522,80 +603,54 @@ void setup() {
 void loop() {
   updateBuzzer();
 
-  // ── 1. Auto-close door after 4 s ─────────────────────────────────────────
+  // 1. Auto-close door after 4 s
   if (doorOpen && millis() - doorOpenedAt >= DOOR_CLOSE_MS) {
     setServo(false);
-    digitalWrite(GREEN_LED, LOW);
-    digitalWrite(RED_LED,   HIGH);
+    digitalWrite(GREEN_LED, LOW); digitalWrite(RED_LED, HIGH);
     showIdle();
   }
 
-  // ── 2. Bidirectional IR people counter ───────────────────────────────────
+  // 2. Bidirectional IR counter
   bool ir1Now = digitalRead(IR1_PIN);
   bool ir2Now = digitalRead(IR2_PIN);
 
-  // IR1 falling edge
   if (ir1Prev == HIGH && ir1Now == LOW) {
-    if (irSeq == 0) {
-      irSeq   = 1;         // IR1 fired first → potentially entering
-      irSeqAt = millis();
-    } else if (irSeq == 2) {
-      // IR2 was first, now IR1 → confirmed EXIT
-      irSeq = 0;
-      reportOccupancy("exit");
-    }
+    if      (irSeq == 0) { irSeq=1; irSeqAt=millis(); }
+    else if (irSeq == 2) { irSeq=0; reportOccupancy("exit"); }
   }
-
-  // IR2 falling edge
   if (ir2Prev == HIGH && ir2Now == LOW) {
-    if (irSeq == 0) {
-      irSeq   = 2;         // IR2 fired first → potentially exiting
-      irSeqAt = millis();
-    } else if (irSeq == 1) {
-      // IR1 was first, now IR2 → confirmed ENTRY
-      irSeq = 0;
-      reportOccupancy("entry");
-    }
+    if      (irSeq == 0) { irSeq=2; irSeqAt=millis(); }
+    else if (irSeq == 1) { irSeq=0; reportOccupancy("entry"); }
   }
-
-  // Sequence timeout — reset if neither sensor completes within 3 s
   if (irSeq != 0 && millis() - irSeqAt > 3000) irSeq = 0;
+  ir1Prev = ir1Now; ir2Prev = ir2Now;
 
-  ir1Prev = ir1Now;
-  ir2Prev = ir2Now;
-
-  // ── 3. RFID card scan ────────────────────────────────────────────────────
+  // 3. RFID scan
   if (!enrollActive && rfid.PICC_IsNewCardPresent() && rfid.PICC_ReadCardSerial()) {
     String uid = "";
-    for (byte i = 0; i < rfid.uid.size; i++) {
+    for (byte i=0; i<rfid.uid.size; i++) {
       if (rfid.uid.uidByte[i] < 0x10) uid += "0";
       uid += String(rfid.uid.uidByte[i], HEX);
     }
     uid.toUpperCase();
-    rfid.PICC_HaltA();
-    rfid.PCD_StopCrypto1();
+    rfid.PICC_HaltA(); rfid.PCD_StopCrypto1();
     Serial.println("RFID: " + uid);
     reportRfidAccess(uid);
   }
 
-  // ── 4. Fingerprint scan ───────────────────────────────────────────────────
+  // 4. Fingerprint scan
   if (!enrollActive && fpSensorReady) {
     int fpId = getFingerprintID();
-    if (fpId > 0) {
-      Serial.println("Fingerprint: " + String(fpId));
-      reportFingerprintAccess(fpId);
-    }
-    // fpId == -2 means no match (sensor recognised a finger but no template)
-    // fpId == -1 means no finger or sensor busy — ignore
+    if (fpId > 0) { Serial.println("FP: " + String(fpId)); reportFingerprintAccess(fpId); }
   }
 
-  // ── 5. Poll for enrollment jobs (every 2 s) ───────────────────────────────
+  // 5. Enrollment job poll
   if (millis() - lastEnrollPoll >= ENROLL_POLL_MS) {
     lastEnrollPoll = millis();
     pollEnrollmentJob();
   }
 
-  // ── 6. Periodic state push to server (every 10 s) ────────────────────────
+  // 6. Periodic state push
   if (millis() - lastStatePush >= STATE_PUSH_MS) {
     lastStatePush = millis();
     pushState();
