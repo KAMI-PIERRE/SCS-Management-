@@ -5,6 +5,26 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>SAN Tech | Smart Classroom</title>
   <link rel="stylesheet" href="style.css">
+  <style>
+    /* ── Demo Controls page ───────────────────────────────────────── */
+    .demo-banner{background:#1b3c5b;border-left:4px solid #f2a43b;padding:12px 18px;border-radius:8px;
+      margin-bottom:18px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;color:#f8f4e8;font-weight:600;}
+    .sim-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:4px;}
+    .sim-btn{display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:16px;border-radius:10px;
+      border:2px solid transparent;cursor:pointer;text-align:left;transition:transform .1s,box-shadow .1s;}
+    .sim-btn:hover{transform:translateY(-2px);box-shadow:0 4px 16px rgba(0,0,0,.18);}
+    .sim-btn:active{transform:translateY(0);}
+    .sim-btn strong{font-size:13px;display:block;}
+    .sim-btn small{font-size:11px;opacity:.8;display:block;}
+    .sim-icon{font-size:22px;margin-bottom:4px;}
+    .sim-entry  {background:#ecf7f3;border-color:#1a9a78;color:#135f4b;}
+    .sim-exit   {background:#fff5e5;border-color:#f2a43b;color:#8a5a00;}
+    .sim-rfid   {background:#edf2ff;border-color:#4776f5;color:#1e3a8a;}
+    .sim-fp     {background:#f3efff;border-color:#745ad4;color:#3b1fa8;}
+    .sim-denied {background:#fff0ef;border-color:#dc6262;color:#7f1d1d;}
+    .sim-reset  {background:#f0f4f8;border-color:#99a3b2;color:#374151;}
+    @media(max-width:700px){.sim-grid{grid-template-columns:1fr;}}
+  </style>
 </head>
 <body>
   <aside>
@@ -16,6 +36,7 @@
       <button class="nav" data-page="attendance" data-label="Student Attendance"><span>✓</span> Student Attendance</button>
       <button class="nav" data-page="occupancy" data-label="Occupancy"><span>♙</span> Occupancy</button>
       <button class="nav" data-page="system" data-label="System Status"><span>⚙</span> System Status</button>
+      <button class="nav" data-page="demo" data-label="Demo Controls"><span>▶</span> Demo Controls</button>
     </nav>
     <div class="side-team"><small>PROJECT TEAM</small><strong>Daniel Niyogushimwa</strong><strong>Gaetan Twayigize</strong></div>
   </aside>
@@ -150,6 +171,77 @@
       <article class="panel hardware-panel"><div class="panel-title"><div><small>PROJECT HARDWARE</small><h3>Connected components</h3></div></div>
         <div class="components"><span>ESP32</span><span>AS608 / R307</span><span>RC522 RFID Reader</span><span>SG90 Servo</span><span>2× IR Sensors</span><span>Relay Module</span><span>16×2 I2C LCD</span><span>LED / Classroom Light</span></div>
       </article>
+    </section>
+
+    <!-- ── Demo Controls page ───────────────────────────────────────── -->
+    <section id="demo" class="page">
+
+      <!-- Auto-demo banner -->
+      <div id="autoDemoBanner" class="demo-banner" style="display:none">
+        <span>⚡ Auto-Demo is running — events firing every 25 seconds</span>
+        <button onclick="simAuto()" class="secondary">Stop Auto-Demo</button>
+      </div>
+
+      <div class="split-grid">
+
+        <!-- Sensor simulations -->
+        <article class="panel">
+          <div class="panel-title"><div><small>HARDWARE SIMULATION</small><h3>Trigger sensor events</h3></div></div>
+          <p class="hint" style="text-align:left;margin-bottom:18px">Press a button to simulate the matching hardware event. The dashboard updates in real time exactly as it would with physical sensors.</p>
+
+          <div class="sim-grid">
+            <button class="sim-btn sim-entry"   onclick="sim('entry')">
+              <span class="sim-icon">→</span>
+              <strong>Entry (IR Sensor)</strong>
+              <small>Person walks into the room</small>
+            </button>
+            <button class="sim-btn sim-exit"    onclick="sim('exit')">
+              <span class="sim-icon">←</span>
+              <strong>Exit (IR Sensor)</strong>
+              <small>Person leaves the room</small>
+            </button>
+            <button class="sim-btn sim-rfid"    onclick="sim('rfid')">
+              <span class="sim-icon">⬡</span>
+              <strong>RFID Card Tap</strong>
+              <small>Authorised student taps card</small>
+            </button>
+            <button class="sim-btn sim-fp"      onclick="sim('fingerprint')">
+              <span class="sim-icon">◉</span>
+              <strong>Fingerprint Scan</strong>
+              <small>Registered fingerprint matched</small>
+            </button>
+            <button class="sim-btn sim-denied"  onclick="sim('denied')">
+              <span class="sim-icon">✕</span>
+              <strong>Access Denied</strong>
+              <small>Unknown RFID card rejected</small>
+            </button>
+            <button class="sim-btn sim-reset"   onclick="sim('reset')">
+              <span class="sim-icon">↺</span>
+              <strong>Reset State</strong>
+              <small>Clear occupancy, lock door, lights off</small>
+            </button>
+          </div>
+        </article>
+
+        <!-- Auto-demo & result -->
+        <div>
+          <article class="panel">
+            <div class="panel-title"><div><small>AUTO-DEMO MODE</small><h3>Hands-free demonstration</h3></div></div>
+            <p class="hint" style="text-align:left">Auto-Demo fires random sensor events every 25 seconds so the dashboard stays lively during your presentation without you needing to click anything.</p>
+            <div style="margin-top:16px">
+              <button id="autoDemoBtn" class="primary" onclick="simAuto()" style="width:100%;padding:14px;font-size:1em">
+                ▶ &nbsp;Start Auto-Demo
+              </button>
+            </div>
+          </article>
+
+          <article class="panel" style="margin-top:0">
+            <div class="panel-title"><div><small>LAST SIMULATION EVENT</small><h3>Result</h3></div></div>
+            <div id="simResult" class="result-box">Press any button above to simulate a hardware event.</div>
+          </article>
+        </div>
+
+      </div>
     </section>
   </main>
   <div id="toast"></div>

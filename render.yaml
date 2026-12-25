@@ -1,8 +1,16 @@
 services:
   - type: web
-    name: smart-classroom-dashboard
+    name: smart-classroom
     runtime: node
     plan: free
     buildCommand: npm ci
     startCommand: npm start
-    healthCheckPath: /api/state
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
+        # Paste your Supabase Transaction-mode connection string here in the
+        # Render dashboard (Environment tab).  Format:
+        # postgresql://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:6543/postgres
