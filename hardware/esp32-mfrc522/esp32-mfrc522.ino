@@ -44,7 +44,7 @@
 // ════════════════════════════════════════════════════════════════════════════
 const char* WIFI_SSID   = "YOUR_WIFI_SSID";       // <<<
 const char* WIFI_PASS   = "YOUR_WIFI_PASSWORD";    // <<<
-const char* SERVER_BASE = "https://smart-classroom.onrender.com"; // <<< your Render URL (no trailing slash)
+const char* SERVER_BASE = "https://smart-classroom-3ugh.onrender.com"; // Render deployment
 // For local testing:  "http://192.168.x.x:3000"
 // ════════════════════════════════════════════════════════════════════════════
 
